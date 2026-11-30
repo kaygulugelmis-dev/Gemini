@@ -1,0 +1,5 @@
+{
+  "name": "Victory / Foxhound CPU Bottleneck Analyzer",
+  "description": "Tam sistem CPU darboğazı analizi, gerçek zamanlı foxhound log çözümleyici ve donanım profiline özel VICTORY_* switch yapılandırıcı.",
+  "requestFramePermissions": []
+}
