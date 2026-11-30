@@ -11,6 +11,7 @@ export interface HardwareProfile {
   gpuVendor: 'nvidia' | 'amd';
   dlssMode: DlssMode;
   frameGen: FrameGenMode;
+  zeroCopyOffload: boolean;
   prioritizeStability: boolean;
 }
 
@@ -25,7 +26,7 @@ export const HARDWARE_PRESETS: HardwarePreset[] = [
   {
     id: 'rtx5080-r7-7700',
     label: 'RTX 5080 + R7 7700 + 32 GB',
-    subtitle: 'Zen 4 AVX-512 · 8C/16T · 16 GB GDDR7 · MFG 3x',
+    subtitle: 'Zen 4 AVX-512 · Sıfır-Kopya GPU · 16 GB GDDR7 · MFG 3x',
     profile: {
       logicalThreads: 16,
       hybridCores: false,
@@ -36,6 +37,7 @@ export const HARDWARE_PRESETS: HardwarePreset[] = [
       gpuVendor: 'nvidia',
       dlssMode: 'quality',
       frameGen: '3',
+      zeroCopyOffload: true,
       prioritizeStability: true,
     },
   },
@@ -53,6 +55,7 @@ export const HARDWARE_PRESETS: HardwarePreset[] = [
       gpuVendor: 'nvidia',
       dlssMode: 'balanced',
       frameGen: '2',
+      zeroCopyOffload: false,
       prioritizeStability: true,
     },
   },
@@ -70,6 +73,7 @@ export const HARDWARE_PRESETS: HardwarePreset[] = [
       gpuVendor: 'nvidia',
       dlssMode: 'balanced',
       frameGen: '2',
+      zeroCopyOffload: false,
       prioritizeStability: true,
     },
   },
@@ -104,6 +108,7 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
     gpuVendor,
     dlssMode,
     frameGen,
+    zeroCopyOffload,
     prioritizeStability,
   } = profile;
 
@@ -156,8 +161,26 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
     },
     {
       key: 'VICTORY_JOIN_PARTS',
-      value: '8',
+      value: '16',
       reason: 'Küçük gönderimleri tek D3D12 paketinde birleştirerek sürücü çağrı yükünü düşürür.',
+      group: 'submission',
+    },
+    {
+      key: 'VICTORY_CLOSED_PLAN',
+      value: '1',
+      reason: 'Komut listesi kapatılırken yenileme özetlerini (ListFront) kayıt iş parçacıklarında önceden katlar.',
+      group: 'submission',
+    },
+    {
+      key: 'VICTORY_JOIN_BARRIERS',
+      value: '1',
+      reason: 'Ardışık D3D12 ResourceBarrier çağrılarını (doku geçişi + aliasing) tek sürücü çağrısında birleştirir.',
+      group: 'submission',
+    },
+    {
+      key: 'VICTORY_LIST_IDLE_MOST',
+      value: ramGb >= 32 ? '1024' : '512',
+      reason: 'Boşta bekleyen komut ayırıcı havuzunu büyüterek kare içinde yeniden oluşturma takılmalarını keser.',
       group: 'submission',
     },
     {
@@ -253,6 +276,18 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
       group: 'memory',
     },
     {
+      key: 'VICTORY_HOLES_ONCE',
+      value: '30',
+      reason: 'Ayrılmamış bellek boşluklarının VirtualQuery sonuçlarını 30 kare önbellekte tutarak binlerce çekirdek çağrısını atlar.',
+      group: 'memory',
+    },
+    {
+      key: 'VICTORY_SCRATCH_SPARE_MB',
+      value: ramGb >= 32 ? '128' : '64',
+      reason: '32 GB bellek baskısında yedek scratch tamponlarını sıfırlamak yerine sıcak tutarak her karede CreateCommittedResource takılmasını önler.',
+      group: 'memory',
+    },
+    {
       key: 'VICTORY_HEAP_SYNC_FIRST',
       value: '1',
       reason: 'Tanımlayıcı yığını senkronizasyonunu kart adımı planlamasıyla paralel başlatır.',
@@ -328,6 +363,23 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
     }
   }
 
+  if (zeroCopyOffload) {
+    switches.push(
+      {
+        key: 'VICTORY_PORT_CONSTANTS',
+        value: '1',
+        reason: '174 MB sabitler yığınını OpenExistingHeapFromAddress1 ile GPU\'ya doğrudan açar (~4.600 sabit kopyasını ve 17 MB/kare kirli takibini kaldırır, sıfır görsel bozulma).',
+        group: 'memory',
+      },
+      {
+        key: 'VICTORY_INPLACE',
+        value: '1',
+        reason: 'Özel ayrılmış tampon-dışı bellek pencerelerini güvenli Aşama 1 yerinde okumaya geçirir (Batch kısa-devresi ile Arc/HashMap ve shadow kopyasını atlar).',
+        group: 'memory',
+      }
+    );
+  }
+
   if (ramGb <= 32 || gpuVendor === 'amd') {
     switches.push({
       key: 'VICTORY_RESIDENCY_LIMITED',
@@ -338,12 +390,19 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
   }
 
   const moreEntries = switches
-    .filter((s) => s.key !== 'VICTORY_FRAMEGEN' && s.key !== 'VICTORY_FRAMEGEN_FRAMES')
+    .filter(
+      (s) =>
+        s.key !== 'VICTORY_FRAMEGEN' &&
+        s.key !== 'VICTORY_FRAMEGEN_FRAMES' &&
+        s.key !== 'VICTORY_PORT_CONSTANTS' &&
+        s.key !== 'VICTORY_INPLACE'
+    )
     .map((s) => `${s.key}='${s.value}'`)
     .join('; ');
   const seriesFlag = consoleProfile === 'series-s' ? ' -SeriesS' : '';
   const fpsFlag = targetFps !== 30 ? ` -Fps ${targetFps}` : '';
   const dlssFlag = gpuVendor === 'nvidia' ? ` -Dlss ${dlssMode}` : ' -Dlss off';
+  const zeroCopyFlag = zeroCopyOffload ? ' -ZeroCopy' : '';
   const fgFlag =
     gpuVendor === 'nvidia' && frameGen !== 'off'
       ? frameGen === '2'
@@ -351,7 +410,7 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
         : ` -FrameGen -FrameGenFrames ${frameGen}`
       : '';
 
-  const powershellCommand = `.\\scripts\\play-foxhound.ps1 -Exe 'D:\\Games\\MyDump\\game_scarlett_master.exe'${seriesFlag}${dlssFlag}${fgFlag}${fpsFlag} -More @{ ${moreEntries} }`;
+  const powershellCommand = `.\\scripts\\play-foxhound.ps1 -Exe 'D:\\Games\\MyDump\\game_scarlett_master.exe'${seriesFlag}${dlssFlag}${fgFlag}${zeroCopyFlag}${fpsFlag} -More @{ ${moreEntries} }`;
 
   const buildCommand = avx512
     ? `.\\scripts\\build-launcher.ps1 -Package -Cpu znver4`
@@ -360,6 +419,11 @@ export function computeTunedConfig(profile: HardwareProfile): TunedConfig {
   const envBlock = switches.map((s) => `$env:${s.key} = "${s.value}"`).join('\n');
 
   const warnings: string[] = [];
+  if (zeroCopyOffload && vramGb < 12) {
+    warnings.push(
+      'Sıfır-Kopya GPU Yük Aktarımı (VICTORY_PORT_CONSTANTS=1 + VICTORY_INPLACE=1) PCIe 4.0/5.0 bant genişliği ve yüksek sistem/ekran kartı bellek payı gerektirir; 8 GB VRAM kartlarda kapatılması önerilir.'
+    );
+  }
   if (ramGb === 32) {
     warnings.push(
       '32 GB RAM ile oyun + uyumluluk katmanı ~48 GB sanal bellek (commit) kullanır. Windows sayfa dosyasının (page file) NVMe SSD üzerinde sistem yönetiminde açık ve en az 30 GB boş alana sahip olduğundan emin olun.'

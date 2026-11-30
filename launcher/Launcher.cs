@@ -475,6 +475,10 @@ namespace Foxhound
                     new string[] { "auto", "sharp", "ondemand" },
                     new string[] { "Auto (all detail)", "All detail loaded (sharp)", "Detail on demand (less VRAM, blurry or missing textures)" },
                     "All detail loaded: every texture level is put on the card. On demand: levels are loaded as they are needed; less memory, but on a full card textures stay blurry or missing (Series S test at 6 GB, 2026-11-28). Auto: all detail on every card."),
+                new Opt("zerocopy", "Zero-copy offload", false, "auto",
+                    new string[] { "auto", "on", "off" },
+                    new string[] { "Auto (on for 16 GB+ cards)", "On (less CPU copy work, safe)", "Off (classic shadow copies)" },
+                    "Lets the graphics card read the title's constants heap (VICTORY_PORT_CONSTANTS=1) and private committed non-buffer memory (VICTORY_INPLACE=1) directly instead of copying them through CPU shadow buffers every frame. Zero visual changes; best on 16 GB+ / PCIe 4.0-5.0 cards."),
                 new Opt("water", "Water", false, "light",
                     new string[] { "light", "nopatches" },
                     new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
@@ -508,7 +512,7 @@ namespace Foxhound
 
         // The switch set tested on an RTX 4070 SUPER (see scripts\play-foxhound.ps1 for what each is).
         static readonly string[] Base = {
-            "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=8", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
+            "VICTORY_THIN=1", "VICTORY_JOIN_PARTS=16", "VICTORY_RELAY=2", "VICTORY_RELAY_COPY=1", "VICTORY_WIDE_BACK=1",
             "VICTORY_CARD_REHASH_RUNS=1", "VICTORY_JOIN_COPIES=1", "VICTORY_CARD_STEPS=2", "VICTORY_CARD_AWAKE=1",
             "VICTORY_CARD_BUFFERS_MIN_KB=64", "VICTORY_INDIRECT_WINDOW=1", "VICTORY_INDIRECT_BATCH=2", "VICTORY_UPLOAD_AHEAD=1",
             "VICTORY_SHOW_AFTER=1", "VICTORY_MAP_THREADS=1", "VICTORY_WC_NO_BACK=1", "VICTORY_WC_NO_BACK_MIN_KB=1024",
@@ -520,6 +524,10 @@ namespace Foxhound
             // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
             // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on an RTX 4070 SUPER).
             "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
+            // Pre-folded per-list refresh plans on close, batched D3D12 barriers, cached uncommitted hole queries,
+            // larger idle list pool, and warm 128 MiB scratch pool under host memory pressure.
+            "VICTORY_CLOSED_PLAN=1", "VICTORY_JOIN_BARRIERS=1", "VICTORY_HOLES_ONCE=30", "VICTORY_LIST_IDLE_MOST=1024",
+            "VICTORY_SCRATCH_SPARE_MB=128",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
             "VICTORY_FAULT_UNLOCKED=1",
@@ -536,10 +544,14 @@ namespace Foxhound
         // Switches that do not change a shader's translation: left out of the stamp that decides
         // whether the shaders are gone through again.
         public static readonly string[] NotOfShaders = {
-            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
+            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_VRAM_BUDGET_MB",
             "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
             "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
-            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN",
+            "VICTORY_LEAVE_OUT", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR",
+            "VICTORY_PORT_CONSTANTS", "VICTORY_INPLACE", "VICTORY_PASSES_HOT", "VICTORY_GUARD_HOT", "VICTORY_DSTORAGE_WORKERS", "VICTORY_SEND_WB", "VICTORY_WIDE_THREADS",
+            "VICTORY_CLOSED_PLAN", "VICTORY_JOIN_BARRIERS", "VICTORY_HOLES_ONCE", "VICTORY_LIST_IDLE_MOST", "VICTORY_SCRATCH_SPARE_MB",
+            "VICTORY_UNDER_FUSED", "VICTORY_ASK_NORESET", "VICTORY_ASK_SPREAD", "VICTORY_BURY_ASYNC", "VICTORY_JOIN_PARTS",
         };
 
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
@@ -597,6 +609,19 @@ namespace Foxhound
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
+            string zc = s.Get("zerocopy", "auto");
+            if (zc == "on" || (zc == "auto" && card.Gb >= 15.5))
+            {
+                env["VICTORY_PORT_CONSTANTS"] = "1";
+                env["VICTORY_INPLACE"] = "1";
+            }
+            if (Environment.ProcessorCount >= 16)
+            {
+                env["VICTORY_PASSES_HOT"] = "50";
+                env["VICTORY_GUARD_HOT"] = "75";
+                env["VICTORY_DSTORAGE_WORKERS"] = "4";
+                env["VICTORY_SEND_WB"] = "0";
+            }
             env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
@@ -806,6 +831,8 @@ namespace Foxhound
             else notes.Add("Frame rate 30, steady (60 also needs 30 GB of RAM and 12 processor threads or more).");
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
+            picks.Add(new KeyValuePair<string, string>("zerocopy", card.Gb >= 15.5 ? "on" : "off"));
+            if (card.Gb >= 15.5) notes.Add("16 GB+ card: Zero-copy CPU offload enabled (VICTORY_PORT_CONSTANTS=1, VICTORY_INPLACE=1) to cut per-frame CPU copy work without visual changes.");
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
             // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
             picks.Add(new KeyValuePair<string, string>("water", "light"));

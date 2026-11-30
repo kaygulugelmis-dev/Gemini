@@ -370,32 +370,103 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
+/// Packs `words` sequential 32-bit values starting at `src` into `[offset, word]`
+/// pairs in `dst` using AVX2 (`_mm256_unpacklo_epi32` / `_mm256_unpackhi_epi32`),
+/// issuing full 64-byte pairs of stores into Write-Combined upload memory.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scatter_words_avx2(src: *const u8, mut offset: u32, words: usize, mut dst: *mut u32) -> *mut u32 {
+    use std::arch::x86_64::*;
+    let mut idx = 0usize;
+    let step = _mm256_set1_epi32(32);
+    let mut offs = _mm256_add_epi32(
+        _mm256_set1_epi32(offset as i32),
+        _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28),
+    );
+    while idx + 8 <= words {
+        // SAFETY: caller guarantees `src` has `words * 4` readable bytes and
+        // `dst` has `words * 8` writable bytes.
+        let vals = unsafe { _mm256_loadu_si256(src.add(idx * 4) as *const __m256i) };
+        let lo128 = _mm256_unpacklo_epi32(offs, vals);
+        let hi128 = _mm256_unpackhi_epi32(offs, vals);
+        let out0 = _mm256_permute2x128_si256::<0x20>(lo128, hi128);
+        let out1 = _mm256_permute2x128_si256::<0x31>(lo128, hi128);
+        unsafe {
+            _mm256_storeu_si256(dst as *mut __m256i, out0);
+            _mm256_storeu_si256(dst.add(8) as *mut __m256i, out1);
+            dst = dst.add(16);
+        }
+        offs = _mm256_add_epi32(offs, step);
+        offset = offset.wrapping_add(32);
+        idx += 8;
+    }
+    while idx < words {
+        // SAFETY: same bounds as above.
+        unsafe {
+            let word = (src.add(idx * 4) as *const u32).read_unaligned();
+            dst.write(offset);
+            dst.add(1).write(word);
+            dst = dst.add(2);
+        }
+        offset = offset.wrapping_add(4);
+        idx += 1;
+    }
+    dst
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
     let mut total_run_bytes = 0u64;
     let mut total_pair_words = 0u64;
-    for (_, ranges) in dirty {
+    // Pre-collected short runs `(cpu_base, start_offset, word_count)` and
+    // chunked scatter tasks `(run_lo, run_hi, dest_offset)` built in one pass.
+    let mut short_runs: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, usize, u64)> = Vec::new();
+    for (shadow, ranges) in dirty {
+        let from = shadow.card_data() as usize;
         let mut runs = Vec::new();
         let mut words = 0usize;
+        let first_short = short_runs.len();
         for &(a, b) in ranges {
             let len = b - a;
-            if short(&(a, b)) {
-                words += len / 4;
+            if short(a, len) {
+                let w = len / 4;
+                if w > 0 {
+                    short_runs.push((from, a, w));
+                    words += w;
+                }
             } else {
                 runs.push((a, at, len));
                 total_run_bytes += len as u64;
                 at += (len as u64).next_multiple_of(64);
             }
         }
+        let pairs_at = at;
+        if words > 0 {
+            let mut dest_off = pairs_at;
+            let mut task_lo = first_short;
+            let mut task_words = 0usize;
+            for idx in first_short..short_runs.len() {
+                task_words += short_runs[idx].2;
+                if idx + 1 - task_lo >= RUNS_AT_A_TIME {
+                    work.push((task_lo, idx + 1, dest_off));
+                    dest_off += task_words as u64 * 8;
+                    task_lo = idx + 1;
+                    task_words = 0;
+                }
+            }
+            if task_lo < short_runs.len() {
+                work.push((task_lo, short_runs.len(), dest_off));
+            }
+        }
         total_pair_words += words as u64;
-        copies.push(Copy { runs, pairs: (at, words as u32) });
+        copies.push(Copy { runs, pairs: (pairs_at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
     if at == 0 {
@@ -404,36 +475,38 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     let memory = memory(host, at)?;
     let total_runs: usize = copies.iter().map(|c| c.runs.len()).sum();
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
+    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
         moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
-        if copy.pairs.1 == 0 {
-            continue;
-        }
-        // (80,000 runs of some words a frame: in pieces of work.)
-        let mut to = memory.data + copy.pairs.0 as usize;
-        for ranges in ranges.chunks(RUNS_AT_A_TIME) {
-            let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
-            if words > 0 {
-                work.push((from, ranges, to));
-                to += words * 8;
-            }
-        }
     }
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = {
+        static AVX2: OnceLock<bool> = OnceLock::new();
+        *AVX2.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    };
     let run_scatter = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
+        let (lo, hi, dest_off) = work[i];
+        let mut to = (memory.data + dest_off as usize) as *mut u32;
+        for &(from, start, words) in &short_runs[lo..hi] {
+            let src = (from + start) as *const u8;
+            #[cfg(target_arch = "x86_64")]
+            if has_avx2 && words >= 8 {
+                // SAFETY: AVX2 detected; `src` lies inside the copy's CPU side
+                // and `to` has room for `words * 2` u32s in `memory.data`.
+                to = unsafe { scatter_words_avx2(src, start as u32, words, to) };
+                continue;
+            }
+            for w in 0..words {
+                let off = start + w * 4;
                 // SAFETY: inside the copy's mapping (its CPU side, which
                 // the thread that asked, and waits, alone writes in these
                 // ranges) and inside the memory, which has room for every
                 // pair, a piece of work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+                    let word = ((from + off) as *const u32).read_unaligned();
+                    to.write(off as u32);
+                    to.add(1).write(word);
+                    to = to.add(2);
                 }
             }
         }

@@ -1850,13 +1850,43 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, and the word that there
-/// is something.
+#[derive(Clone, Copy)]
+struct ScopedFn(*const (dyn Fn(usize) + Sync));
+
+// SAFETY: the closure is `Sync`, and `wide_for` keeps it alive until
+// `scoped_active` reaches 0 and `state.scoped` is cleared.
+unsafe impl Send for ScopedFn {}
+
+#[derive(Clone, Copy)]
+struct ScopedWork {
+    func: ScopedFn,
+    count: usize,
+    epoch: u64,
+}
+
+struct WorkerState {
+    jobs: std::collections::VecDeque<Job>,
+    scoped: Option<ScopedWork>,
+    epoch: u64,
+}
+
+/// Threads kept for [`wide`]: both queued jobs (`wide_run`) and zero-allocation
+/// lock-free scoped batches (`wide_each`, `wide_chunks`, `take_snapshots`).
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    state: Mutex<WorkerState>,
     more: std::sync::Condvar,
-    /// How many jobs there are, for [`spin`].
+    /// Number of queued `Job`s waiting in `state.jobs`.
     there: std::sync::atomic::AtomicUsize,
+    /// Published epoch of the latest scoped batch (Release/Acquire).
+    scoped_epoch: AtomicU64,
+    /// Lock-free item cursor for the active scoped batch.
+    scoped_next: AtomicUsize,
+    /// Number of helper threads currently inside the active scoped batch.
+    scoped_active: AtomicUsize,
+    /// Guards the single scoped slot (always acquired via `try_lock`, falling
+    /// back to `state.jobs` for nested calls so deadlock is impossible).
+    scoped_turn: Mutex<()>,
+    scoped_idle: std::sync::Condvar,
     /// How many [`Hot`] stand: while one does, an idle helper waits awake
     /// ([`passes_hot_us`]).
     hot: AtomicUsize,
@@ -1921,7 +1951,7 @@ pub(crate) fn hot() -> Hot {
     workers.busy_at.store(now_us(), Ordering::Relaxed);
     if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
         // Woken now, they are awake when the first pass comes.
-        let _queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let _state = workers.state.lock().unwrap_or_else(|e| e.into_inner());
         workers.more.notify_all();
     }
     Hot(true)
@@ -1984,9 +2014,18 @@ fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(std::collections::VecDeque::new()),
+        state: Mutex::new(WorkerState {
+            jobs: std::collections::VecDeque::new(),
+            scoped: None,
+            epoch: 0,
+        }),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        scoped_epoch: AtomicU64::new(0),
+        scoped_next: AtomicUsize::new(0),
+        scoped_active: AtomicUsize::new(0),
+        scoped_turn: Mutex::new(()),
+        scoped_idle: std::sync::Condvar::new(),
         hot: AtomicUsize::new(0),
         busy_at: AtomicU64::new(0),
     });
@@ -1995,15 +2034,24 @@ fn workers() -> &'static Workers {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
+                let mut seen_epoch = 0u64;
+                enum Task {
+                    Scoped(ScopedWork),
+                    Queued(Job),
+                }
                 loop {
-                    let job = 'found: loop {
+                    let has_work = || {
+                        workers.there.load(Ordering::Acquire) > 0
+                            || workers.scoped_epoch.load(Ordering::Acquire) != seen_epoch
+                    };
+                    let task = 'found: loop {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
-                        spin(|| workers.there.load(Ordering::Acquire) > 0);
+                        spin(has_work);
                         // While a submission is prepared: awake until work
                         // comes (`passes_hot_us`).
                         let mut turns = 0u32;
-                        while workers.there.load(Ordering::Acquire) == 0 && stay_awake(workers) {
+                        while !has_work() && stay_awake(workers) {
                             for _ in 0..32 {
                                 std::hint::spin_loop();
                             }
@@ -2012,30 +2060,117 @@ fn workers() -> &'static Workers {
                                 std::thread::yield_now();
                             }
                         }
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(job) = jobs.pop_front() {
-                            workers.there.fetch_sub(1, Ordering::AcqRel);
-                            break 'found job;
+                        let mut st = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(sc) = st.scoped
+                                && sc.epoch != seen_epoch
+                            {
+                                seen_epoch = sc.epoch;
+                                // Register active BEFORE dropping `state` so
+                                // `wide_for` cannot return while we run `sc`.
+                                workers.scoped_active.fetch_add(1, Ordering::AcqRel);
+                                break 'found Task::Scoped(sc);
+                            }
+                            seen_epoch = st.epoch;
+                            if let Some(job) = st.jobs.pop_front() {
+                                workers.there.fetch_sub(1, Ordering::AcqRel);
+                                break 'found Task::Queued(job);
+                            }
+                            if stay_awake(workers) {
+                                break;
+                            }
+                            st = workers.more.wait(st).unwrap_or_else(|e| e.into_inner());
+                            // (Woken by `hot`, a scoped batch, or a queued job.)
                         }
-                        if stay_awake(workers) {
-                            continue;
-                        }
-                        jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                        if let Some(job) = jobs.pop_front() {
-                            workers.there.fetch_sub(1, Ordering::AcqRel);
-                            break 'found job;
-                        }
-                        // (Woken by `hot`, or for a job another took.)
                     };
                     workers.busy_at.store(now_us(), Ordering::Relaxed);
-                    let _working = crate::timeline::span("a job for another thread");
-                    job();
-                    workers.busy_at.store(now_us(), Ordering::Relaxed);
+                    match task {
+                        Task::Scoped(sc) => {
+                            let _working = crate::timeline::span("a job for another thread");
+                            loop {
+                                let i = workers.scoped_next.fetch_add(1, Ordering::Relaxed);
+                                if i >= sc.count {
+                                    break;
+                                }
+                                // SAFETY: counted in `scoped_active`, so `wide_for` has not returned.
+                                unsafe { (*sc.func.0)(i) };
+                            }
+                            workers.busy_at.store(now_us(), Ordering::Relaxed);
+                            if workers.scoped_active.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                let _g = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+                                workers.scoped_idle.notify_all();
+                            }
+                        }
+                        Task::Queued(job) => {
+                            let _working = crate::timeline::span("a job for another thread");
+                            job();
+                            workers.busy_at.store(now_us(), Ordering::Relaxed);
+                        }
+                    }
                 }
             });
         }
     });
     workers
+}
+
+/// Zero-allocation lock-free scoped parallel dispatch over `0..count` on the
+/// `victory-wide` helpers and this thread. Returns `true` if executed via the
+/// fast scoped slot, or `false` if a scoped batch is already active on another
+/// (or outer) call so the caller can fall back to [`wide`] without deadlocking.
+fn try_wide_for(count: usize, f: &(dyn Fn(usize) + Sync)) -> bool {
+    if count == 0 {
+        return true;
+    }
+    if count == 1 {
+        f(0);
+        return true;
+    }
+    let workers = workers();
+    let Ok(_turn) = workers.scoped_turn.try_lock() else {
+        return false;
+    };
+    let _wide = crate::timeline::span("work spread over threads");
+    // SAFETY: lifetime erased only until this call returns, and it does not
+    // return before `state.scoped = None` and `scoped_active == 0`.
+    let func = ScopedFn(unsafe {
+        std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f)
+    });
+    {
+        let mut st = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.epoch = st.epoch.wrapping_add(1);
+        let epoch = st.epoch;
+        workers.scoped_next.store(0, Ordering::Relaxed);
+        st.scoped = Some(ScopedWork { func, count, epoch });
+        workers.scoped_epoch.store(epoch, Ordering::Release);
+    }
+    let wake = (count - 1).min(wide_threads());
+    if wake >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..wake).for_each(|_| workers.more.notify_one());
+    }
+    loop {
+        let i = workers.scoped_next.fetch_add(1, Ordering::Relaxed);
+        if i >= count {
+            break;
+        }
+        f(i);
+    }
+    {
+        let mut st = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.scoped = None;
+    }
+    if workers.scoped_active.load(Ordering::Acquire) > 0 {
+        spin(|| workers.scoped_active.load(Ordering::Acquire) == 0);
+        if workers.scoped_active.load(Ordering::Acquire) > 0 {
+            let mut st = workers.state.lock().unwrap_or_else(|e| e.into_inner());
+            while workers.scoped_active.load(Ordering::Acquire) > 0 {
+                st = workers.scoped_idle.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+    true
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
@@ -2066,11 +2201,11 @@ fn wide(jobs: Vec<Job>) {
         cond: std::sync::Condvar::new(),
     });
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = workers.state.lock().unwrap_or_else(|e| e.into_inner());
         workers.there.fetch_add(jobs.len(), Ordering::AcqRel);
         for job in jobs {
             let done = done.clone();
-            queue.push_back(Box::new(move || {
+            st.jobs.push_back(Box::new(move || {
                 job();
                 if done.left.fetch_sub(1, Ordering::AcqRel) == 1 {
                     let _g = done.wait.lock().unwrap_or_else(|e| e.into_inner());
@@ -2085,7 +2220,7 @@ fn wide(jobs: Vec<Job>) {
         (0..wake).for_each(|_| workers.more.notify_one());
     }
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = workers.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.pop_front();
         match job {
             Some(job) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
@@ -2115,6 +2250,9 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if try_wide_for(n, &work) {
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -2145,8 +2283,19 @@ pub(crate) fn wide_chunks(
     second: impl Fn(usize, usize) + Send + Sync + 'static,
 ) {
     let chunk = chunk.max(1);
-    let jobs_needed = first_n + second_n.div_ceil(chunk);
+    let second_chunks = second_n.div_ceil(chunk);
+    let jobs_needed = first_n + second_chunks;
     if jobs_needed == 0 {
+        return;
+    }
+    if try_wide_for(jobs_needed, &|idx| {
+        if idx < first_n {
+            first(idx);
+        } else {
+            let start = (idx - first_n) * chunk;
+            second(start, (start + chunk).min(second_n));
+        }
+    }) {
         return;
     }
     let next_first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2194,7 +2343,38 @@ pub(crate) fn take_snapshots() {
     if snaps.is_empty() {
         return;
     }
-    wide(copy_jobs(snaps));
+    let mut pieces: Vec<(usize, usize, usize)> = Vec::with_capacity(snaps.len());
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut group_start = 0usize;
+    let mut bytes = 0usize;
+    for (src, dst, len) in snaps {
+        let mut at = 0;
+        while at < len {
+            let n = (WIDE_JOB - bytes).min(len - at);
+            pieces.push((src + at, dst + at, n));
+            at += n;
+            bytes += n;
+            if bytes >= WIDE_JOB {
+                groups.push((group_start, pieces.len()));
+                group_start = pieces.len();
+                bytes = 0;
+            }
+        }
+    }
+    if group_start < pieces.len() {
+        groups.push((group_start, pieces.len()));
+    }
+    let copy_group = |g: usize| {
+        let (lo, hi) = groups[g];
+        for &(src, dst, len) in &pieces[lo..hi] {
+            // SAFETY: the caller's ranges: a host copy's mapping and
+            // its snapshot, which do not overlap.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
+    };
+    if !try_wide_for(groups.len(), &copy_group) {
+        (0..groups.len()).for_each(copy_group);
+    }
 }
 
 /// `copies` (from, to, bytes) as pieces of work of about [`WIDE_JOB`]
@@ -3080,6 +3260,222 @@ unsafe fn word_runs_avx2_into(title: &[u8], held: &[u8], runs: &mut Vec<(usize, 
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
+}
+
+/// Whether [`Shadow::merge_under_writes`] and carded diff refreshes compare
+/// and store changed words in a single SIMD pass (`VICTORY_UNDER_FUSED=0`:
+/// two-pass compare then copy, as before).
+fn under_fused() -> bool {
+    crate::toggled!("VICTORY_UNDER_FUSED")
+}
+
+/// [`word_runs`], and every differing SIMD vector of `held` takes `title`'s
+/// bytes in the same pass (`held` equals `title` afterwards).
+fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    word_runs_put_into(at, title, held, &mut runs);
+    runs
+}
+
+/// Like [`word_runs_put`], reusing `runs` across pages.
+fn word_runs_put_into(at: usize, title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    runs.clear();
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() {
+        static SIMD: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let simd = *SIMD.get_or_init(|| {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                2
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                1
+            } else {
+                0
+            }
+        });
+        if simd == 2 {
+            // SAFETY: the processor has AVX-512F, and the lengths are the same.
+            unsafe { word_runs_put_avx512_into(title, held, runs) };
+            return;
+        }
+        if simd == 1 {
+            // SAFETY: the processor has AVX2, and the lengths are the same.
+            unsafe { word_runs_put_avx2_into(title, held, runs) };
+            return;
+        }
+    }
+    *runs = dword_runs(at, title, held, 0);
+    for &(r, m) in runs.iter() {
+        held[r..r + m].copy_from_slice(&title[r..r + m]);
+    }
+}
+
+/// # Safety
+/// AVX-512F, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn word_runs_put_avx512_into(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    runs.clear();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() && runs.capacity() < 128 {
+                runs.reserve(128);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let mut i = 0;
+    while i + 256 <= n {
+        // SAFETY: inside both slices (`i + 256 <= n`).
+        unsafe {
+            let tp = title.as_ptr().add(i);
+            let hp = held.as_mut_ptr().add(i);
+            let now0 = _mm512_loadu_si512(tp.cast());
+            let now1 = _mm512_loadu_si512(tp.add(64).cast());
+            let now2 = _mm512_loadu_si512(tp.add(128).cast());
+            let now3 = _mm512_loadu_si512(tp.add(192).cast());
+            let m0 = _mm512_cmpneq_epi32_mask(now0, _mm512_loadu_si512(hp.cast()));
+            let m1 = _mm512_cmpneq_epi32_mask(now1, _mm512_loadu_si512(hp.add(64).cast()));
+            let m2 = _mm512_cmpneq_epi32_mask(now2, _mm512_loadu_si512(hp.add(128).cast()));
+            let m3 = _mm512_cmpneq_epi32_mask(now3, _mm512_loadu_si512(hp.add(192).cast()));
+            let mut differ = u64::from(m0)
+                | (u64::from(m1) << 16)
+                | (u64::from(m2) << 32)
+                | (u64::from(m3) << 48);
+            if differ != 0 {
+                if m0 != 0 {
+                    _mm512_storeu_si512(hp.cast(), now0);
+                }
+                if m1 != 0 {
+                    _mm512_storeu_si512(hp.add(64).cast(), now1);
+                }
+                if m2 != 0 {
+                    _mm512_storeu_si512(hp.add(128).cast(), now2);
+                }
+                if m3 != 0 {
+                    _mm512_storeu_si512(hp.add(192).cast(), now3);
+                }
+                while differ != 0 {
+                    let first = differ.trailing_zeros();
+                    let count = (differ >> first).trailing_ones();
+                    push(i + 4 * first as usize, 4 * count as usize);
+                    if first + count >= 64 {
+                        break;
+                    }
+                    differ &= u64::MAX << (first + count);
+                }
+            }
+        }
+        i += 256;
+    }
+    while i + 64 <= n {
+        // SAFETY: inside both slices (`i + 64 <= n`).
+        unsafe {
+            let tp = title.as_ptr().add(i);
+            let hp = held.as_mut_ptr().add(i);
+            let now = _mm512_loadu_si512(tp.cast());
+            let m = _mm512_cmpneq_epi32_mask(now, _mm512_loadu_si512(hp.cast()));
+            if m != 0 {
+                _mm512_storeu_si512(hp.cast(), now);
+                let mut differ = u64::from(m);
+                while differ != 0 {
+                    let first = differ.trailing_zeros();
+                    let count = (differ >> first).trailing_ones();
+                    push(i + 4 * first as usize, 4 * count as usize);
+                    if first + count >= 16 {
+                        break;
+                    }
+                    differ &= u64::MAX << (first + count);
+                }
+            }
+        }
+        i += 64;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_put_avx2_into(title: &[u8], held: &mut [u8], runs: &mut Vec<(usize, usize)>) {
+    use std::arch::x86_64::*;
+    runs.clear();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() && runs.capacity() < 128 {
+                runs.reserve(128);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let ones = _mm256_set1_epi32(-1);
+    let mut i = 0;
+    while i + 128 <= n {
+        // SAFETY: inside both slices (`i + 128 <= n`).
+        unsafe {
+            let tp = title.as_ptr().add(i);
+            let hp = held.as_mut_ptr().add(i);
+            let now0 = _mm256_loadu_si256(tp.cast());
+            let now1 = _mm256_loadu_si256(tp.add(32).cast());
+            let now2 = _mm256_loadu_si256(tp.add(64).cast());
+            let now3 = _mm256_loadu_si256(tp.add(96).cast());
+            let eq0 = _mm256_cmpeq_epi32(now0, _mm256_loadu_si256(hp.cast()));
+            let eq1 = _mm256_cmpeq_epi32(now1, _mm256_loadu_si256(hp.add(32).cast()));
+            let eq2 = _mm256_cmpeq_epi32(now2, _mm256_loadu_si256(hp.add(64).cast()));
+            let eq3 = _mm256_cmpeq_epi32(now3, _mm256_loadu_si256(hp.add(96).cast()));
+            let all_eq = _mm256_and_si256(_mm256_and_si256(eq0, eq1), _mm256_and_si256(eq2, eq3));
+            if _mm256_testc_si256(all_eq, ones) == 0 {
+                let m0 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) as u8;
+                let m1 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq1)) as u8;
+                let m2 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq2)) as u8;
+                let m3 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq3)) as u8;
+                if m0 != 0 {
+                    _mm256_storeu_si256(hp.cast(), now0);
+                }
+                if m1 != 0 {
+                    _mm256_storeu_si256(hp.add(32).cast(), now1);
+                }
+                if m2 != 0 {
+                    _mm256_storeu_si256(hp.add(64).cast(), now2);
+                }
+                if m3 != 0 {
+                    _mm256_storeu_si256(hp.add(96).cast(), now3);
+                }
+                let mut differ = u32::from(m0)
+                    | (u32::from(m1) << 8)
+                    | (u32::from(m2) << 16)
+                    | (u32::from(m3) << 24);
+                while differ != 0 {
+                    let first = differ.trailing_zeros();
+                    let count = (differ >> first).trailing_ones();
+                    push(i + 4 * first as usize, 4 * count as usize);
+                    if first + count >= 32 {
+                        break;
+                    }
+                    differ &= u32::MAX << (first + count);
+                }
+            }
+        }
+        i += 128;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
 }
 
 /// What shaders wrote goes into title memory from `at` on: `title` is what
@@ -4689,13 +5085,44 @@ impl Shadow {
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
+                // Compared and put in, in one pass ([`under_fused`]), where
+                // the most copies of their own the page can have are left
+                // to take: they are taken first, and what is not used is
+                // given back.
                 let words_under = crate::host::words_under();
-                let runs = if words_under { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                let most = (n / 260 + 1) as i64;
+                let fused = words_under
+                    && under_fused()
+                    && !crate::host::upcheck::on()
+                    && at.is_multiple_of(4)
+                    && lo.is_multiple_of(4)
+                    && n.is_multiple_of(4)
+                    && {
+                        if left.fetch_sub(most, Ordering::Relaxed) >= most {
+                            true
+                        } else {
+                            left.fetch_add(most, Ordering::Relaxed);
+                            false
+                        }
+                    };
+                let runs = if fused {
+                    word_runs_put(lo, title, held)
+                } else if words_under {
+                    word_runs(lo, title, held)
+                } else {
+                    changed_runs(title, held)
+                };
                 let copies = if words_under {
                     runs.iter().filter(|&&(r, m)| !crate::host::goes_as_words(at + r, m)).count() as i64
                 } else {
                     runs.len() as i64
                 };
+                if fused {
+                    debug_assert!(copies <= most);
+                    left.fetch_add(most - copies, Ordering::Relaxed);
+                    let bytes: u64 = runs.iter().map(|&(_, m)| m as u64).sum();
+                    return Ok(Some((runs, bytes)));
+                }
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
                 }
@@ -5129,11 +5556,14 @@ impl Shadow {
                     if whole {
                         runs.clear();
                         runs.push((0, n));
+                        held.copy_from_slice(title);
+                    } else if under_fused() {
+                        word_runs_put_into(at, title, held, runs);
                     } else {
                         word_runs_into(at, held, title, runs);
-                    }
-                    for &(a, len) in runs.iter() {
-                        held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        for &(a, len) in runs.iter() {
+                            held[a..a + len].copy_from_slice(&title[a..a + len]);
+                        }
                     }
                     self.changed_runs(at - start, runs);
                     self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));

@@ -364,11 +364,29 @@ impl Askings {
 
 impl Drop for Askings {
     fn drop(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
         let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
-        for range in &self.0 {
-            if let Some(i) = held.iter().position(|r| r == range) {
-                held.swap_remove(i);
+        if self.0.len() == held.len() && held.as_slice() == self.0.as_slice() {
+            held.clear();
+        } else if self.0.len() <= 4 {
+            for range in &self.0 {
+                if let Some(i) = held.iter().position(|r| r == range) {
+                    held.swap_remove(i);
+                }
             }
+        } else {
+            let mut removed = vec![false; self.0.len()];
+            held.retain(|r| {
+                if let Ok(idx) = self.0.binary_search(r)
+                    && !removed[idx]
+                {
+                    removed[idx] = true;
+                    return false;
+                }
+                true
+            });
         }
         drop(held);
         ASKING.1.notify_all();
@@ -403,6 +421,60 @@ thread_local! {
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Whether `GetWriteWatch` asks without resetting (`0` flag) and resets
+/// only the pages it found written after (`VICTORY_ASK_NORESET=1`; off by
+/// default). What is answered is the same: a page found written is reset
+/// before the caller copies it, so a write after the walk is in the copy or
+/// seen by the next asking; a page not found is not reset.
+fn no_reset() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_NORESET").is_some_and(|v| v == "1"))
+}
+
+/// Resets the write watch of the 4 KiB pages at `found` (in order), a run of
+/// neighbours at a time.
+fn reset_found(found: &[usize]) {
+    use windows_sys::Win32::System::Memory::ResetWriteWatch;
+    let mut i = 0;
+    while i < found.len() {
+        let mut k = i + 1;
+        while k < found.len() && found[k] == found[k - 1] + KERNEL_PAGE {
+            k += 1;
+        }
+        // SAFETY: pages the kernel just reported write-watched.
+        unsafe { ResetWriteWatch(found[i] as *const _, (k - i) * KERNEL_PAGE) };
+        i = k;
+    }
+}
+
+/// Whether a submission's askings are made on several threads at once
+/// (`VICTORY_ASK_SPREAD=1`; off by default): the same askings of the same
+/// ranges, all held by the asking thread meanwhile.
+fn spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// `each(i)` for every `i` below `n`, on the threads kept for landing if
+/// [`spread`] and there are enough; what each returns, in order, without
+/// per-slot mutex overhead.
+fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if !spread() || n < 4 {
+        return (0..n).map(each).collect();
+    }
+    struct Disjoint<U>(Vec<std::cell::UnsafeCell<Option<U>>>);
+    // SAFETY: each index `0..n` is written at most once by the worker that
+    // claims `i` in `crate::land::each_under`, which joins before we read.
+    unsafe impl<U: Send> Sync for Disjoint<U> {}
+    let out = Disjoint((0..n).map(|_| std::cell::UnsafeCell::new(None)).collect());
+    crate::land::each_under(n, &|i| {
+        let v = each(i);
+        // SAFETY: `i` is unique to this invocation in `each_under`.
+        unsafe { *out.0[i].get() = Some(v) };
+    });
+    out.0.into_iter().filter_map(|c| c.into_inner()).collect()
+}
+
 /// The pages of `[first, last)` the kernel says were written since it was
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
@@ -418,10 +490,11 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         let mut granularity = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let keep = no_reset();
         // SAFETY: the answer buffer holds `count` entries.
         let failed = unsafe {
             GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
+                if keep { 0 } else { WRITE_WATCH_FLAG_RESET },
                 (first * PAGE) as *const _,
                 (last - first) * PAGE,
                 found.as_mut_ptr().cast(),
@@ -436,6 +509,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         if failed {
             return None;
+        }
+        if keep {
+            reset_found(&found[..count]);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -514,8 +590,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     // Those pages held ([`hold_pages`]) until the answers are in the journal.
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    for &(i, k, ..) in &runs {
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+    for (a, w) in spread_each(runs.len(), |r| {
+        let (i, k, ..) = runs[r];
+        let (mut a, mut w) = (Vec::new(), Vec::new());
+        ask_run(&pieces[i..k], &mut a, &mut w);
+        (a, w)
+    }) {
+        asked.extend(a);
+        written.extend(w);
     }
     note_hot(&written);
     merge_ahead(&mut asked);
@@ -853,25 +935,30 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     // (Those held, and no others: a range's bits found since are no reason
     // to ask about a range not held.)
-    let mut written = Vec::new();
-    let mut extra: Vec<(usize, usize)> = Vec::new();
-    for (first, last) in alone {
-        let pos = ahead.partition_point(|&(a, _)| a <= first);
-        let covered = (pos > 0 && ahead[pos - 1].1 >= last)
-            || extra.iter().any(|&(a, b)| a <= first && last <= b);
-        if !covered && let Some(pages) = kernel_written(first, last) {
-            written.extend(pages);
-            extra.push((first, last));
-            if extra.len() >= 16 {
-                ahead.append(&mut extra);
-                merge_ahead(&mut ahead);
-            }
+    // Deduplicate and prune already-covered ranges so parallel `GetWriteWatch`
+    // askings (`VICTORY_ASK_SPREAD=1`) never query overlapping spans twice.
+    let mut candidates = alone;
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut alone_ranges: Vec<(usize, usize)> = Vec::with_capacity(candidates.len());
+    let mut max_end = 0usize;
+    for (first, last) in candidates {
+        if last > max_end {
+            alone_ranges.push((first, last));
+            max_end = last;
         }
     }
-    if !extra.is_empty() {
-        ahead.extend(extra);
-        merge_ahead(&mut ahead);
+    let answers = spread_each(alone_ranges.len(), |r| {
+        let (first, last) = alone_ranges[r];
+        kernel_written(first, last)
+    });
+    let mut written = Vec::new();
+    for (&(first, last), found) in alone_ranges.iter().zip(answers) {
+        if let Some(pages) = found {
+            written.extend(pages);
+            ahead.push((first, last));
+        }
     }
+    merge_ahead(&mut ahead);
     note_hot(&written);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
@@ -1778,6 +1865,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    forget_holes(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2419,7 +2507,7 @@ fn guard_locked(
     for block in unsure {
         // One question for the blocks of a region.
         if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
+            uncommitted_until = uncommitted_end_cached(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
@@ -2801,7 +2889,7 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         }
         PROTECTED.clear(block);
         if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
+            uncommitted_until = uncommitted_end_cached(block);
             #[cfg(feature = "diagnostics")]
             tally(9, 1);
         }
@@ -2811,6 +2899,82 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
                 g.held.insert(block);
             }
         }
+    }
+}
+
+/// Holes asked about (`VICTORY_HOLES_ONCE=<frames>`): by first block, the
+/// hole's end ([`uncommitted_end`]) and the frame it was asked in; no two
+/// overlap. Refreshes ask about holes in the title's streaming pools thousands
+/// of times a frame. What the runtime maps, unmaps or commits forgets the holes
+/// it touches; a commit it is not told of shows that many frames later at most.
+static HOLES_ASKED: Mutex<BTreeMap<usize, (usize, u64)>> = Mutex::new(BTreeMap::new());
+
+/// [`uncommitted_end`], or the answer for the hole holding `block` from fewer
+/// than `VICTORY_HOLES_ONCE` frames ago.
+fn uncommitted_end_cached(block: usize) -> usize {
+    let frames = holes_once();
+    if frames == 0 {
+        return uncommitted_end(block);
+    }
+    let frame = crate::frame::current();
+    if let Some((_, &(end, at))) = HOLES_ASKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .range(..=block)
+        .next_back()
+        && block < end
+        && frame.saturating_sub(at) < frames
+    {
+        return end;
+    }
+    let end = uncommitted_end(block);
+    if end > block {
+        let mut holes = HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        forget_holes_in(&mut holes, block, end);
+        holes.insert(block, (end, frame));
+    }
+    end
+}
+
+/// How many frames a hole's answer stands (`VICTORY_HOLES_ONCE=<frames>`,
+/// 30 unless given; 0: asked every time, as before).
+fn holes_once() -> u64 {
+    // (Tests map and free memory with no word to the runtime.)
+    if cfg!(test) {
+        return 0;
+    }
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_HOLES_ONCE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(30)
+    })
+}
+
+/// What the runtime maps, unmaps or commits at `[at, at + len)`: the answers
+/// for holes there no longer stand.
+fn forget_holes(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    forget_holes_in(
+        &mut HOLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()),
+        at / BLOCK,
+        at.saturating_add(len).div_ceil(BLOCK),
+    );
+}
+
+/// Takes the holes overlapping blocks `[first, last)` out of `holes`.
+fn forget_holes_in(holes: &mut BTreeMap<usize, (usize, u64)>, first: usize, last: usize) {
+    let before = holes
+        .range(..first)
+        .next_back()
+        .filter(|(_, (end, _))| *end > first)
+        .map(|(&start, _)| start);
+    let inside: Vec<usize> = holes.range(first..last).map(|(&start, _)| start).collect();
+    for start in before.into_iter().chain(inside) {
+        holes.remove(&start);
     }
 }
 
@@ -3310,6 +3474,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    forget_holes(at, len);
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -3320,6 +3485,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    forget_holes(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3344,6 +3510,9 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// was noted of its blocks (guarded, clean, absent) would be taken for true
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
+    if len != 0 {
+        forget_holes(at, len);
+    }
     crate::shadow::write_combined_freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;

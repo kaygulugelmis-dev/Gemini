@@ -899,6 +899,7 @@ export default function App() {
                     profile.vramGb === preset.profile.vramGb &&
                     profile.hybridCores === preset.profile.hybridCores &&
                     profile.avx512 === preset.profile.avx512 &&
+                    profile.zeroCopyOffload === preset.profile.zeroCopyOffload &&
                     profile.frameGen === preset.profile.frameGen;
                   return (
                     <button
@@ -1086,6 +1087,17 @@ export default function App() {
                   </div>
 
                   <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                    <label className="flex items-center justify-between gap-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <span>Sıfır-Kopya GPU Yük Aktarımı (PORT_CONSTANTS + INPLACE=1)</span>
+                      <input
+                        type="checkbox"
+                        checked={profile.zeroCopyOffload}
+                        onChange={(e) =>
+                          setProfile((prev) => ({ ...prev, zeroCopyOffload: e.target.checked }))
+                        }
+                        className="w-4 h-4 accent-blue-600 cursor-pointer"
+                      />
+                    </label>
                     <label className="flex items-center justify-between gap-3 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
                       <span>AVX-512 Destekli İşlemci (Ryzen 7000/9000 Zen 4/5)</span>
                       <input

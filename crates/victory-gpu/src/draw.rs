@@ -4520,6 +4520,8 @@ impl State {
             if x > 65_535 {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
+            // Flush any joined barriers on `list.list` before recording on `list6`.
+            let _ = &*list.list;
             // SAFETY: an open list with everything set.
             unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
             self.drew(Some(p));

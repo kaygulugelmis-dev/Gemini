@@ -620,13 +620,20 @@ pub(crate) fn sync_heaps() {
         let copied = host.copied_begin(step as usize);
         let samplers = heap.samplers();
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
+        struct SyncSlots<T>(Vec<std::cell::UnsafeCell<T>>);
+        // SAFETY: `each_view` executes each index `n` in `0..len` at most once
+        // across all threads and joins all workers before `SyncSlots` is read.
+        unsafe impl<T: Send> Sync for SyncSlots<T> {}
+        let chunk_count = parts.len().div_ceil(pages_a_job);
+        let found = SyncSlots((0..chunk_count).map(|_| std::cell::UnsafeCell::new(SyncPart::default())).collect());
+        crate::land::each_view(true, chunk_count, &|n| {
             let mut out = SyncPart::default();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
-            for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
+            let lo = n * pages_a_job;
+            let hi = (lo + pages_a_job).min(parts.len());
+            for &(from, to) in &parts[lo..hi] {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
@@ -718,11 +725,12 @@ pub(crate) fn sync_heaps() {
                     }] += 1;
                 }
             }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            // SAFETY: index `n` is written exclusively by this worker.
+            unsafe { *found.0[n].get() = out };
         });
         drop(copied);
-        for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+        for part in found.0 {
+            let mut part = part.into_inner();
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -741,7 +749,9 @@ pub(crate) fn sync_heaps() {
         spent[1] += since(began);
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+            let lo = n * records_a_job;
+            let hi = (lo + records_a_job).min(make.len());
+            for &index in &make[lo..hi] {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
         });

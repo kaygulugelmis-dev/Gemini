@@ -32,6 +32,9 @@ param(
     [ValidateRange(2, 4)][int]$FrameGenFrames = 2,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
+    # Zero-copy GPU offload: direct GPU reads for constants heap (VICTORY_PORT_CONSTANTS=1) and safe stage-1
+    # in-place private committed non-buffer windows (VICTORY_INPLACE=1). Zero visual regression; best on 16 GB+ GPUs.
+    [switch]$ZeroCopy,
     [switch]$PrepareOnly,
     [switch]$NoPrepare,
     [hashtable]$More = @{}
@@ -39,7 +42,7 @@ param(
 $repo = Split-Path $PSScriptRoot -Parent
 $settings = @{
     # Submission and copy machinery
-    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
+    VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '16'; VICTORY_RELAY = '2'; VICTORY_RELAY_COPY = '1'; VICTORY_WIDE_BACK = '1'
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
@@ -55,6 +58,9 @@ $settings = @{
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13)
     VICTORY_TEXSPK_PASS_MS = '8'; VICTORY_PASSES_HOT = '1'
     VICTORY_SUBMIT_SPLIT = '1'; VICTORY_ASK_FIRST = '1'; VICTORY_OFF_LINE = '1'
+    # Pre-folded list plans on close, batched D3D12 barriers, cached hole queries, warm scratch & larger list pool
+    VICTORY_CLOSED_PLAN = '1'; VICTORY_JOIN_BARRIERS = '1'; VICTORY_HOLES_ONCE = '30'
+    VICTORY_LIST_IDLE_MOST = '1024'; VICTORY_SCRATCH_SPARE_MB = '128'
     # Write faults without the guards' lock (issue #8): title threads waited 13-17 ms a frame; 2-3 % faster
     VICTORY_FAULT_UNLOCKED = '1'
     # Stores into guarded memory done beside the guard; blocks written again and again left open for 50 ms
@@ -92,6 +98,10 @@ if ($Dlss -ne 'off') {
     }
 }
 if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
+if ($ZeroCopy) {
+    $settings.VICTORY_PORT_CONSTANTS = '1'
+    $settings.VICTORY_INPLACE = '1'
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
